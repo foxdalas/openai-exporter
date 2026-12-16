@@ -1,0 +1,11 @@
+groups:
+  - name: openai-exporter
+    rules:
+      - alert: OpenAIExporterLagging
+        expr: openai_exporter_lag_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "openai-exporter usage window is {{ $value | humanizeDuration }} behind real time"
+          description: "Token and API-key alerts are late by this amount. Expected steady state is scrape.delay + scrape.interval (about 6m with defaults). Raise the threshold if scrape.delay is raised."
