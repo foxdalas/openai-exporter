@@ -2,9 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -524,4 +530,209 @@ func TestFetchCostData_ErrorCases(t *testing.T) {
 
 func strPtr(s string) *string {
 	return &s
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// newStubExporter returns an exporter whose HTTP client answers every request locally. Completions requests
+// get one bucket echoing the requested window; the returned accessor lists the requested completions windows.
+func newStubExporter(t *testing.T) (*Exporter, func() [][2]int64) {
+	t.Helper()
+
+	var (
+		mu      sync.Mutex
+		windows [][2]int64
+	)
+
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"object":"page","data":[],"has_more":false}`
+		if r.URL.Path == "/v1/organization/usage/completions" {
+			q := r.URL.Query()
+			var start, end int64
+			if _, err := fmt.Sscan(q.Get("start_time"), &start); err != nil {
+				return nil, err
+			}
+			if _, err := fmt.Sscan(q.Get("end_time"), &end); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			windows = append(windows, [2]int64{start, end})
+			mu.Unlock()
+			body = fmt.Sprintf(`{"object":"page","data":[{"object":"bucket","start_time":%d,"end_time":%d,"results":[`+
+				`{"object":"organization.usage.completions.result","input_tokens":100,"model":"gpt-test",`+
+				`"project_id":null,"user_id":null,"api_key_id":null,"batch":false}]}],"has_more":false}`, start, end)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})
+
+	e := &Exporter{client: &http.Client{Transport: transport}, apiKey: "test-key", orgID: "test-org"}
+	return e, func() [][2]int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][2]int64(nil), windows...)
+	}
+}
+
+// setCollectConfig sets the collection flags, replaces sleep with a recorder and resets usage state.
+// Everything, including lastScrape, is restored when the test ends.
+func setCollectConfig(t *testing.T, interval, delay time.Duration) *[]time.Duration {
+	t.Helper()
+
+	oldInterval, oldDelay, oldSleep := *scrapeInterval, *scrapeDelay, sleep
+	oldLastScrape := atomic.LoadInt64(&lastScrape)
+	stateMu.Lock()
+	oldUsageState := usageState
+	usageState = make(map[string]float64)
+	stateMu.Unlock()
+
+	*scrapeInterval, *scrapeDelay = interval, delay
+	sleeps := &[]time.Duration{}
+	sleep = func(d time.Duration) { *sleeps = append(*sleeps, d) }
+
+	t.Cleanup(func() {
+		*scrapeInterval, *scrapeDelay, sleep = oldInterval, oldDelay, oldSleep
+		atomic.StoreInt64(&lastScrape, oldLastScrape)
+		stateMu.Lock()
+		usageState = oldUsageState
+		stateMu.Unlock()
+	})
+	return sleeps
+}
+
+func TestWaitBeforeWindow(t *testing.T) {
+	const windowEnd = int64(1_700_000_000)
+	delay := 5 * time.Minute
+	ready := time.Unix(windowEnd, 0).Add(delay)
+
+	tests := []struct {
+		name string
+		now  time.Time
+		want time.Duration
+	}{
+		{"before window is settled", ready.Add(-30 * time.Second), 30 * time.Second},
+		{"exactly settled", ready, 0},
+		{"behind", ready.Add(90 * time.Second), -90 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, waitBeforeWindow(windowEnd, delay, tt.now))
+		})
+	}
+}
+
+func TestUsageLag(t *testing.T) {
+	old := atomic.LoadInt64(&lastScrape)
+	t.Cleanup(func() { atomic.StoreInt64(&lastScrape, old) })
+
+	now := time.Now().Truncate(time.Second)
+	atomic.StoreInt64(&lastScrape, now.Unix()-400)
+
+	assert.Equal(t, 400*time.Second, usageLag(now))
+}
+
+// simulateCycle advances a simulated clock through one collection cycle the way collectOnce does.
+func simulateCycle(cursor, clock time.Time, step, delay, fetch time.Duration) (time.Time, time.Time) {
+	if w := waitBeforeWindow(cursor.Add(step).Unix(), delay, clock); w > 0 {
+		clock = clock.Add(w)
+	}
+	clock = clock.Add(fetch)
+	return cursor.Add(step), clock
+}
+
+func TestLagDoesNotDriftWithSlowFetches(t *testing.T) {
+	const step, delay, fetch = time.Minute, 5 * time.Minute, 3200 * time.Millisecond
+	cursor := time.Unix(1_700_000_000, 0)
+	clock := cursor.Add(delay)
+
+	for i := range 1000 {
+		cursor, clock = simulateCycle(cursor, clock, step, delay, fetch)
+		require.Equal(t, delay+fetch, clock.Sub(cursor), "cycle %d", i+1)
+	}
+}
+
+func TestLagRecoversAfterSlowFetches(t *testing.T) {
+	const step, delay = time.Minute, 5 * time.Minute
+	cursor := time.Unix(1_700_000_000, 0)
+	clock := cursor.Add(delay)
+
+	for range 10 {
+		cursor, clock = simulateCycle(cursor, clock, step, delay, 90*time.Second)
+	}
+	assert.Equal(t, 11*time.Minute, clock.Sub(cursor))
+
+	for range 40 {
+		cursor, clock = simulateCycle(cursor, clock, step, delay, 3200*time.Millisecond)
+	}
+	assert.Equal(t, delay+3200*time.Millisecond, clock.Sub(cursor))
+}
+
+func TestCollectOnce_CatchesUpWithoutSleeping(t *testing.T) {
+	sleeps := setCollectConfig(t, time.Minute, 5*time.Minute)
+	e, windows := newStubExporter(t)
+
+	seed := time.Now().Truncate(time.Minute).Add(-5*time.Minute).Unix() - 600
+	atomic.StoreInt64(&lastScrape, seed)
+
+	for range 10 {
+		e.collectOnce()
+	}
+
+	assert.Empty(t, *sleeps)
+	assert.Equal(t, seed+600, atomic.LoadInt64(&lastScrape))
+
+	got := windows()
+	sort.Slice(got, func(i, j int) bool { return got[i][0] < got[j][0] })
+	want := make([][2]int64, 10)
+	for i := range want {
+		want[i] = [2]int64{seed + 60*int64(i), seed + 60*int64(i+1)}
+	}
+	assert.Equal(t, want, got)
+
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	assert.Len(t, usageState, 50)
+}
+
+func TestCollectOnce_WaitsWhenCaughtUp(t *testing.T) {
+	sleeps := setCollectConfig(t, time.Minute, 5*time.Minute)
+	e, _ := newStubExporter(t)
+
+	seed := time.Now().Truncate(time.Minute).Add(-5 * time.Minute).Unix()
+	atomic.StoreInt64(&lastScrape, seed)
+
+	e.collectOnce()
+
+	require.Len(t, *sleeps, 1)
+	d := (*sleeps)[0]
+	assert.Greater(t, d, time.Duration(0))
+	assert.LessOrEqual(t, d, time.Minute)
+	assert.Equal(t, seed+60, atomic.LoadInt64(&lastScrape))
+}
+
+func TestLagGauge_Exported(t *testing.T) {
+	old := atomic.LoadInt64(&lastScrape)
+	t.Cleanup(func() { atomic.StoreInt64(&lastScrape, old) })
+	atomic.StoreInt64(&lastScrape, time.Now().Unix()-400)
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, mf := range families {
+		if mf.GetName() != "openai_exporter_lag_seconds" {
+			continue
+		}
+		require.Len(t, mf.GetMetric(), 1)
+		v := mf.GetMetric()[0].GetGauge().GetValue()
+		assert.GreaterOrEqual(t, v, 400.0)
+		assert.LessOrEqual(t, v, 405.0)
+		return
+	}
+	t.Fatal("metric openai_exporter_lag_seconds not exported")
 }

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -76,11 +77,15 @@ func (f *FloatOrString) UnmarshalJSON(data []byte) error {
 var (
 	stateMu sync.RWMutex
 	// usageState stores already processed buckets to avoid double counting.
-	usageState   = make(map[string]float64)
+	usageState = make(map[string]float64)
+	// lastScrape is the end (Unix seconds) of the last collected usage window; access with sync/atomic.
 	lastScrape   = int64(0)
 	projectNames = make(map[string]string) // mapping project_id -> project_name
 	apiKeyNames  = make(map[string]string) // mapping api_key_id -> api_key_name
 )
+
+// sleep is time.Sleep; tests replace it.
+var sleep = time.Sleep
 
 // Prometheus Metric and CLI Flags
 
@@ -94,7 +99,9 @@ var (
 	metricsPath   = flag.String("web.telemetry-path", "/metrics", "Path under which to expose metrics")
 	// API polling interval; also used to determine the time window (last minute).
 	scrapeInterval = flag.Duration("scrape.interval", 1*time.Minute, "Interval for API calls and data window")
-	logLevel       = flag.String("log.level", "info", "Log level")
+	// How long after a usage window ends before it is read; OpenAI usage buckets are counted once, so they must be settled.
+	scrapeDelay = flag.Duration("scrape.delay", 5*time.Minute, "Delay between the end of a usage window and reading it")
+	logLevel    = flag.String("log.level", "info", "Log level")
 
 	usageEndpoints = []UsageEndpoint{
 		{Path: "completions", Name: "completions"},
@@ -120,11 +127,19 @@ var (
 		},
 		[]string{"date", "project_id", "project_name", "line_item", "organization_id", "currency"},
 	)
+	exporterLag = prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "openai_exporter_lag_seconds",
+			Help: "Seconds between now and the end of the last collected usage window. Steady state is scrape.delay to scrape.delay + scrape.interval.",
+		},
+		func() float64 { return usageLag(time.Now()).Seconds() },
+	)
 )
 
 func init() {
 	prometheus.MustRegister(tokensTotal)
 	prometheus.MustRegister(dailyCostUSD)
+	prometheus.MustRegister(exporterLag)
 }
 
 func setupLogging() {
@@ -529,37 +544,58 @@ func (e *Exporter) fetchCostData(startTime, endTime int64) error {
 	return nil
 }
 
-// collect performs a loop to gather data for the last time window (one minute).
-// For each cycle, a time window is determined: from (current time - scrape.interval) to current time.
+// waitBeforeWindow returns how long to wait before the usage window ending at windowEnd (Unix seconds)
+// may be read. Zero or negative means the exporter is behind and must collect immediately.
+func waitBeforeWindow(windowEnd int64, delay time.Duration, now time.Time) time.Duration {
+	return time.Unix(windowEnd, 0).Add(delay).Sub(now)
+}
+
+// usageLag returns how far the end of the last collected usage window is behind now.
+func usageLag(now time.Time) time.Duration {
+	return now.Sub(time.Unix(atomic.LoadInt64(&lastScrape), 0))
+}
+
+// collect gathers usage windows forever.
 func (e *Exporter) collect() {
-	stepSec := int64((*scrapeInterval) / time.Second)
 	for {
-		startTime := lastScrape
-		endTime := lastScrape + stepSec
-
-		logrus.Infof("Starting collection cycle: startTime=%d, endTime=%d", startTime, endTime)
-
-		var wg sync.WaitGroup
-		for _, endpoint := range usageEndpoints {
-			wg.Add(1)
-			go func(ep UsageEndpoint) {
-				defer wg.Done()
-				if err := e.fetchUsageData(ep, startTime, endTime); err != nil {
-					logrus.WithError(err).Errorf("Error fetching data from %s", ep.Path)
-				}
-			}(endpoint)
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := e.fetchCostData(startTime, endTime+60*60*24); err != nil {
-				logrus.WithError(err).Warn("Error fetching cost data")
-			}
-		}()
-		wg.Wait()
-		lastScrape += stepSec
-		time.Sleep(*scrapeInterval)
+		e.collectOnce()
 	}
+}
+
+// collectOnce collects the usage window [lastScrape, lastScrape+scrape.interval) and advances lastScrape.
+// It first waits until the window is scrape.delay old. When the exporter is behind it does not wait,
+// so consecutive calls catch up to real time.
+func (e *Exporter) collectOnce() {
+	stepSec := int64((*scrapeInterval) / time.Second)
+	startTime := atomic.LoadInt64(&lastScrape)
+	endTime := startTime + stepSec
+
+	if wait := waitBeforeWindow(endTime, *scrapeDelay, time.Now()); wait > 0 {
+		sleep(wait)
+	}
+
+	logrus.Infof("Starting collection cycle: startTime=%d, endTime=%d", startTime, endTime)
+
+	var wg sync.WaitGroup
+	for _, endpoint := range usageEndpoints {
+		wg.Add(1)
+		go func(ep UsageEndpoint) {
+			defer wg.Done()
+			if err := e.fetchUsageData(ep, startTime, endTime); err != nil {
+				logrus.WithError(err).Errorf("Error fetching data from %s", ep.Path)
+			}
+		}(endpoint)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := e.fetchCostData(startTime, endTime+60*60*24); err != nil {
+			logrus.WithError(err).Warn("Error fetching cost data")
+		}
+	}()
+	wg.Wait()
+
+	atomic.StoreInt64(&lastScrape, endTime)
 }
 
 // Main Function
@@ -568,7 +604,14 @@ func main() {
 	flag.Parse()
 	setupLogging()
 
-	lastScrape = time.Now().Round(time.Minute).Add(-*scrapeInterval).Unix()
+	if *scrapeInterval < time.Second {
+		logrus.Fatal("scrape.interval must be at least 1s")
+	}
+	if *scrapeDelay < 0 {
+		logrus.Fatal("scrape.delay must not be negative")
+	}
+
+	atomic.StoreInt64(&lastScrape, time.Now().Truncate(time.Minute).Add(-*scrapeDelay-*scrapeInterval).Unix())
 	exporter, err := NewExporter()
 	if err != nil {
 		logrus.Fatal(err)
